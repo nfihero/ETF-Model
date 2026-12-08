@@ -1,21 +1,26 @@
-// Default watchlist. Each ETF is measured against its own category benchmark
-// (an index or a broad-market ETF) plus the risk-free rate. Edit freely — any
-// Yahoo Finance symbol works for both `symbol` and `benchmark`.
-export const ETFS = [
-  { symbol: 'SPY',  name: 'SPDR S&P 500',                 category: 'US Large Cap',       benchmark: 'VT'  },
-  { symbol: 'QQQ',  name: 'Invesco QQQ (Nasdaq-100)',     category: 'US Large Growth',    benchmark: 'SPY' },
-  { symbol: 'VTI',  name: 'Vanguard Total Stock Market',  category: 'US Total Market',    benchmark: 'SPY' },
-  { symbol: 'IWM',  name: 'iShares Russell 2000',         category: 'US Small Cap',       benchmark: 'SPY' },
-  { symbol: 'SCHD', name: 'Schwab US Dividend Equity',    category: 'US Dividend',        benchmark: 'SPY' },
-  { symbol: 'XLK',  name: 'Technology Select Sector',     category: 'Sector: Technology', benchmark: 'QQQ' },
-  { symbol: 'VXUS', name: 'Vanguard Total International', category: 'International',      benchmark: 'VT'  },
-  { symbol: 'AGG',  name: 'iShares Core US Aggregate Bond', category: 'US Bonds',         benchmark: 'BIL' },
-  { symbol: 'GLD',  name: 'SPDR Gold Shares',             category: 'Commodity: Gold',    benchmark: 'SPY' },
-  { symbol: 'ARKK', name: 'ARK Innovation',               category: 'Thematic Growth',    benchmark: 'QQQ' },
-];
+import { readFileSync } from 'node:fs';
+
+// The watchlist lives in etfs.json so it can be edited in GitHub's web editor
+// or extended by the "Add ETF" workflow (scripts/add-etf.js).
+//   watchlist   — shown on the dashboard, each scored against its own benchmark
+//   comparables — extra funds shown only on the Course Lens page (sector
+//                 "pure plays" for the cost-of-capital comparison)
+// Any Yahoo Finance symbol works for both `symbol` and `benchmark`.
+const lists = JSON.parse(readFileSync(new URL('../etfs.json', import.meta.url), 'utf8'));
+export const ETFS = lists.watchlist;
+export const COMPARABLES = lists.comparables || [];
+
+// Market portfolio proxies for CAPM (FIN 361 L10: practitioners use the
+// S&P 500). The first is the default and the one the score's alpha test uses.
+export const MARKET_PROXIES = ['SPY', 'VT'];
 
 // 13-week US Treasury bill yield (annualised %), used as the risk-free rate.
 export const RISK_FREE_SYMBOL = '^IRX';
+// 10-year Treasury yield (%), the long-term risk-free rate L10 says
+// practitioners use for the cost of capital.
+export const LONG_RATE_SYMBOL = '^TNX';
+// Below this average daily dollar volume an ETF is flagged as thinly traded.
+export const THIN_VOLUME_USD = 1_000_000;
 
 // Look-back windows the UI can choose from, in trading days.
 export const RANGES = {

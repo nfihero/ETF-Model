@@ -31,6 +31,7 @@
   <main>
     <section class="controls" aria-label="Filters">
       <a id="back" class="back" href="#/" hidden>← All ETFs</a>
+      <a id="lens-link" class="back lens-link" href="#/lens">📘 Course Lens</a>
       <div class="segmented" id="ranges" role="radiogroup" aria-label="Look-back window"></div>
       <label class="sort">Sort
         <select id="sort">
@@ -63,7 +64,7 @@
 
     <section class="method">
       <h2>How the score works</h2>
-      <p>Each ETF is tested against <strong>its category benchmark</strong> and the <strong>risk-free rate</strong> (13-week T-bill yield). Every test scores +1, 0 or −1, is weighted, and the weighted mean is mapped onto 0–100.
+      <p>Each ETF is tested against <strong>its category benchmark</strong>, the <strong>market</strong> (S&amp;P 500, for CAPM alpha) and the <strong>risk-free rate</strong> (13-week T-bill yield). Every test scores +1, 0 or −1, is weighted, and the weighted mean is mapped onto 0–100. A fund younger than the selected window gets no score.
         <strong>65+</strong> is Favorable, <strong>35 or below</strong> is Unfavorable, anything between is Neutral.</p>
       <ul id="method-list"></ul>
       <p class="muted small">This is an analytical tool, not investment advice. Past performance does not predict future returns.</p>
@@ -71,6 +72,7 @@
     </div>
 
     <div id="view-etf" hidden></div>
+    <div id="view-lens" hidden></div>
   </main>
 
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>

@@ -56,8 +56,8 @@ test('alignSeries inner-joins on date', () => {
 });
 
 const baseMetrics = {
-  benchmarkSymbol: 'SPY',
-  totalReturn: 0.2, excessReturn: 0.05, sharpe: 1.2, alpha: 0.03, beta: 1,
+  benchmarkSymbol: 'QQQ', marketSymbol: 'SPY',
+  totalReturn: 0.2, excessReturn: 0.05, sharpe: 1.2, alpha: 0.03, beta: 1, capmAlpha: 0.03, capmBeta: 1.1,
   informationRatio: 0.6, trackingError: 0.05, maxDrawdown: -0.08, riskFree: 0.04,
   priceVsSma200: 0.06, goldenCross: true, momentum3m: 0.02,
   benchmark: { totalReturn: 0.15, sharpe: 0.9, maxDrawdown: -0.12 },
@@ -72,12 +72,19 @@ test('strong ETF scores 100 and is favourable', () => {
 
 test('weak ETF is unfavourable', () => {
   const weak = {
-    ...baseMetrics, totalReturn: 0.02, excessReturn: -0.13, sharpe: 0.1, alpha: -0.05,
+    ...baseMetrics, totalReturn: 0.02, excessReturn: -0.13, sharpe: 0.1, alpha: -0.05, capmAlpha: -0.05,
     informationRatio: -0.8, maxDrawdown: -0.25, priceVsSma200: -0.05, momentum3m: -0.04,
   };
   const c = compositeScore(buildSignals(weak));
   assert.equal(c.score, 0);
   assert.equal(c.verdict, 'unfavorable');
+});
+
+test('the alpha test uses CAPM alpha against the market, not the category benchmark', () => {
+  const s = buildSignals({ ...baseMetrics, alpha: 0.10, capmAlpha: -0.04 });
+  const a = s.find((x) => x.key === 'alpha');
+  assert.equal(a.score, -1);
+  assert.match(a.against, /SPY/);
 });
 
 test('missing inputs score neutral instead of failing', () => {

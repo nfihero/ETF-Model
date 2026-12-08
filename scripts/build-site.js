@@ -6,6 +6,7 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { buildDashboard, buildEtfDetail } from '../src/analysis.js';
 import { ETFS, RANGES } from '../src/config.js';
+import { buildCourseLens } from '../src/lens.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = `${root}dist`;
@@ -29,7 +30,8 @@ for (const etf of ETFS) {
   const detail = await buildEtfDetail({ symbol: etf.symbol });
   await writeFile(`${out}/data/etf/${encodeURIComponent(etf.symbol)}.json`, JSON.stringify(detail));
 }
+await writeFile(`${out}/data/lens.json`, JSON.stringify(await buildCourseLens()));
 // Pages serves files starting with "_" only when Jekyll is disabled.
 await writeFile(`${out}/.nojekyll`, '');
 
-console.log(`[build] dist/ ready — ${Object.keys(RANGES).length} windows, ${ETFS.length} ETFs, data source: ${source}`);
+console.log(`[build] dist/ ready — ${Object.keys(RANGES).length} windows, ${ETFS.length} ETFs + Course Lens, data source: ${source}`);

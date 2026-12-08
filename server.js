@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDashboard, buildEtfDetail } from './src/analysis.js';
+import { buildCourseLens } from './src/lens.js';
 import { DATA_SOURCE, DEFAULT_RANGE, PORT, RANGES } from './src/config.js';
 
 const PUBLIC = join(fileURLToPath(new URL('.', import.meta.url)), 'public');
@@ -63,6 +64,7 @@ const server = createServer(async (req, res) => {
   try {
     if (url.pathname === '/api/dashboard') return await handleApi(url, res);
     if (url.pathname.startsWith('/api/etf/')) return await handleDetail(url, res);
+    if (url.pathname === '/api/lens') return sendJson(res, 200, await buildCourseLens());
     return await serveStatic(url.pathname, res);
   } catch (err) {
     console.error(err);

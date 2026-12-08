@@ -68,24 +68,33 @@ async function yahooChart(symbol, params) {
 const toDate = (ts, offset = 0) => new Date((ts + offset) * 1000).toISOString().slice(0, 10);
 
 async function liveHistory(symbol) {
-  const r = await yahooChart(symbol, { range: '10y', interval: '1d', includeAdjustedClose: 'true' });
+  const r = await yahooChart(symbol, { range: '10y', interval: '1d', includeAdjustedClose: 'true', events: 'div' });
   const ts = r.timestamp || [];
-  const close = r.indicators?.quote?.[0]?.close || [];
+  const quote = r.indicators?.quote?.[0] || {};
+  const close = quote.close || [];
+  const volume = quote.volume || [];
   // Adjusted closes include dividends, so returns are total returns.
   const adj = r.indicators?.adjclose?.[0]?.adjclose || close;
   const offset = r.meta?.gmtoffset || 0;
   const points = [];
   for (let i = 0; i < ts.length; i++) {
     if (adj[i] == null || close[i] == null) continue;
-    points.push({ date: toDate(ts[i], offset), close: adj[i], raw: close[i] });
+    points.push({ date: toDate(ts[i], offset), close: adj[i], raw: close[i], volume: volume[i] ?? null });
   }
   if (points.length < 2) throw new Error(`Yahoo ${symbol}: no history`);
+  // Cash dividends per share, on the unadjusted price scale.
+  const dividends = Object.values(r.events?.dividends || {})
+    .map((d) => ({ date: toDate(d.date, offset), amount: d.amount }))
+    .filter((d) => Number.isFinite(d.amount))
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
   return {
     symbol,
     source: 'live',
     name: r.meta?.longName || r.meta?.shortName || symbol,
     currency: r.meta?.currency || 'USD',
+    inception: r.meta?.firstTradeDate ? toDate(r.meta.firstTradeDate, offset) : points[0].date,
     points,
+    dividends,
   };
 }
 
@@ -143,6 +152,13 @@ const DEMO_PROFILE = {
   QQQ: [1.2, 0.007, 350], IWM: [1.15, 0.009, 190], SCHD: [0.8, 0.007, 75],
   XLK: [1.3, 0.008, 180], VXUS: [0.85, 0.006, 55], AGG: [0.05, 0.003, 98],
   BIL: [0, 0.0002, 91.5], GLD: [0.1, 0.009, 180], ARKK: [1.7, 0.02, 45],
+  XLU: [0.45, 0.009, 80], XLV: [0.7, 0.007, 145], XLF: [1.1, 0.008, 52],
+  XLE: [0.9, 0.014, 90], XLP: [0.55, 0.006, 80],
+};
+// Approximate annual dividend yields for the demo.
+const DEMO_YIELD = {
+  SPY: 0.013, VT: 0.02, VTI: 0.013, QQQ: 0.006, IWM: 0.012, SCHD: 0.035, XLK: 0.007,
+  VXUS: 0.03, AGG: 0.037, BIL: 0.045, XLU: 0.03, XLV: 0.016, XLF: 0.015, XLE: 0.033, XLP: 0.026,
 };
 
 function businessDays(count) {
@@ -173,16 +189,29 @@ function demoHistory(symbol) {
   return demoCache.get(symbol);
 }
 
+// Demo-only funds that exercise the short-history and thin-trading paths:
+// symbol -> [trading days of history, dollar volume per day].
+const DEMO_YOUNG = { NEWX: [300, 250_000] };
+
 function makeDemoHistory(symbol) {
+  if (DEMO_YOUNG[symbol]) {
+    const [days, dollars] = DEMO_YOUNG[symbol];
+    const full = makeDemoHistory(`${symbol}~`);
+    const points = full.points.slice(-days).map((p) => ({ ...p, volume: dollars / p.raw }));
+    return { ...full, symbol, name: symbol, inception: points[0].date, points, dividends: [] };
+  }
   const dates = businessDays(DEMO_DAYS);
-  if (symbol === '^IRX') {
+  if (symbol === '^IRX' || symbol === '^TNX') {
     const rand = mulberry32(hashString(symbol));
-    let y = 1.5;
+    const long = symbol === '^TNX';
+    let y = long ? 2.2 : 1.5;
     const points = dates.map((date, i) => {
       y = Math.min(5.5, Math.max(0.05, y + 0.02 * gaussian(rand) + (i > 600 && i < 1300 ? 0.004 : -0.0003)));
-      return { date, close: y, raw: y };
+      const v = long ? Math.max(y, 0.6) + 0.3 : y;
+      return { date, close: v, raw: v, volume: null };
     });
-    return { symbol, source: 'demo', name: '13 Week Treasury Bill', currency: 'USD', points };
+    const name = long ? 'CBOE Interest Rate 10 Year T No' : '13 Week Treasury Bill';
+    return { symbol, source: 'demo', name, currency: 'USD', inception: dates[0], points, dividends: [] };
   }
   const seed = hashString(symbol);
   const rand = mulberry32(seed);
@@ -196,8 +225,18 @@ function makeDemoHistory(symbol) {
   });
   // Rescale so the latest price lands near a realistic level.
   const k = start / price;
-  const points = dates.map((date, i) => ({ date, close: path[i] * k, raw: path[i] * k }));
-  return { symbol, source: 'demo', name: symbol, currency: 'USD', points };
+  const vol = 2e6 + (seed % 5e7); // shares/day
+  const points = dates.map((date, i) => ({ date, close: path[i] * k, raw: path[i] * k, volume: vol }));
+  // Quarterly dividends at roughly the demo yield. Demo prices are
+  // already "total return", so raw and adjusted closes coincide.
+  const yld = DEMO_YIELD[symbol] ?? 0;
+  const dividends = [];
+  if (yld > 0) {
+    for (let i = 40; i < dates.length; i += 63) {
+      dividends.push({ date: dates[i], amount: Math.round(points[i].raw * yld / 4 * 1e4) / 1e4 });
+    }
+  }
+  return { symbol, source: 'demo', name: symbol, currency: 'USD', inception: dates[0], points, dividends };
 }
 
 function demoQuote(symbol, history) {
@@ -215,6 +254,23 @@ function demoQuote(symbol, history) {
 }
 
 // ---------------------------------------------------------------- public API
+
+// Name, type and first trading day of a symbol, straight from Yahoo (used by
+// scripts/add-etf.js to validate a ticker before adding it).
+export async function yahooMeta(symbol) {
+  const r = await yahooChart(symbol, { range: '1mo', interval: '1d' });
+  const m = r.meta || {};
+  const toIso = (t) => (t ? toDate(t, m.gmtoffset || 0) : null);
+  return {
+    symbol: m.symbol || symbol,
+    name: m.longName || m.shortName || null,
+    type: m.instrumentType || null,
+    currency: m.currency || null,
+    exchange: m.fullExchangeName || m.exchangeName || null,
+    inception: toIso(m.firstTradeDate),
+    bars: (r.timestamp || []).length,
+  };
+}
 
 export async function getHistory(symbol) {
   if (DATA_SOURCE === 'demo') return demoHistory(symbol);
