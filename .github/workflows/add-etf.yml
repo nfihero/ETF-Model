@@ -1,0 +1,62 @@
+name: Add ETF
+
+# Actions tab → "Add ETF" → Run workflow. Checks the ticker on Yahoo Finance,
+# appends it to etfs.json on main, then republishes the dashboard.
+on:
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: 'Ticker to add (e.g. JEPI)'
+        required: true
+        type: string
+      benchmark:
+        description: 'Benchmark ticker to score it against'
+        required: false
+        default: 'SPY'
+        type: string
+      category:
+        description: 'Category label (optional, e.g. "Income")'
+        required: false
+        type: string
+
+permissions:
+  contents: write  # commit etfs.json
+  actions: write   # start the publish workflow
+
+concurrency:
+  group: add-etf
+  cancel-in-progress: false
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Inputs go through env vars, never straight into the shell script.
+      - name: Validate and add
+        env:
+          SYMBOL: ${{ inputs.symbol }}
+          BENCHMARK: ${{ inputs.benchmark }}
+          CATEGORY: ${{ inputs.category }}
+        run: node scripts/add-etf.js "$SYMBOL" "$BENCHMARK" "$CATEGORY"
+      - run: npm test
+      - name: Commit to main
+        env:
+          SYMBOL: ${{ inputs.symbol }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add etfs.json
+          git commit -m "Add $(echo "$SYMBOL" | tr '[:lower:]' '[:upper:]') to the watchlist"
+          git push origin HEAD:main
+      # Pushes made with the workflow token don't trigger other workflows,
+      # so start the publish run explicitly.
+      - name: Republish the dashboard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main

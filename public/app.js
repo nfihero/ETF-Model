@@ -4,6 +4,10 @@
 //   server — talks to `node server.js` (live prices, custom tickers)
 //   static — reads pre-built JSON snapshots (the GitHub Pages build)
 
+import {
+  decodeHoldings, installNotes, loadHoldings, noteBtn, renderCourseSection, renderLensPage,
+} from './lens.js';
+
 const $ = (sel) => document.querySelector(sel);
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const RANGES = ['1M', '3M', '6M', 'YTD', '1Y', '3Y', '5Y'];
@@ -27,6 +31,7 @@ const state = {
   extra: store.get('extra', []),       // ["TSLA:QQQ", ...] — server mode only
   data: null,                          // dashboard payload for state.range
   details: new Map(),                  // symbol -> detail payload
+  lens: null,                          // Course Lens payload (loaded on first visit)
   tableSort: { key: 'score', dir: -1 },
   route: { view: 'dashboard' },
 };
@@ -40,17 +45,37 @@ const signClass = (x) => (x == null || Math.abs(x) < 1e-9 ? '' : x > 0 ? 'pos' :
 const fmtDate = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pctCell = (v, d = 1) => `<span class="${signClass(v)}">${fmtPct(v, d)}</span>`;
+const fmtMonth = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+const fmtUsdShort = (x) => (x >= 1e9 ? `$${(x / 1e9).toFixed(1)}B` : x >= 1e6 ? `$${(x / 1e6).toFixed(1)}M` : `$${Math.round(x / 1e3)}K`);
+const RANGE_DAYS = { '1M': 21, '3M': 63, '6M': 126, YTD: 0, '1Y': 252, '3Y': 756, '5Y': 1260 };
+// "1Y return", or "Since Oct 2025" when the fund is younger than the window.
+const returnLabel = (e) => (e.coverage && !e.coverage.filled ? `Since ${fmtMonth(e.coverage.from)}` : `${state.range} return`);
+// Badges for funds that are new (under 2 years of history) or thinly traded.
+function listingBadges(l, { long = false } = {}) {
+  if (!l) return '';
+  const out = [];
+  if (!l.historyCapped && l.historyDays < 504) {
+    out.push(`<span class="flag new" title="First traded ${fmtDate(l.inception)}">${long ? `Inception ${fmtMonth(l.inception)}` : `New · ${fmtMonth(l.inception)}`}</span>`);
+  } else if (long && !l.historyCapped) {
+    out.push(`<span class="flag" title="First traded ${fmtDate(l.inception)}">Inception ${fmtMonth(l.inception)}</span>`);
+  }
+  if (l.thin) {
+    out.push(`<span class="flag thin" title="Average daily dollar volume ${fmtUsdShort(l.avgDollarVolume)}: beta and volatility may be understated">⚠ Thinly traded${long ? ` · ${fmtUsdShort(l.avgDollarVolume)}/day` : ''}</span>`);
+  }
+  return out.join('');
+}
 
 const VERDICT = {
   favorable: { label: 'Favorable', icon: '<path d="M7 1.5 13 12H1z"/>', color: 'good' },
   neutral: { label: 'Neutral', icon: '<circle cx="7" cy="7" r="5"/>', color: 'warning' },
   unfavorable: { label: 'Unfavorable', icon: '<path d="M7 12.5 1 2h12z"/>', color: 'critical' },
+  insufficient: { label: 'Too new', icon: '<circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="2"/>', color: 'muted' },
 };
 const badge = (c) => `<span class="badge ${c.verdict}">
   <svg viewBox="0 0 14 14" aria-hidden="true">${VERDICT[c.verdict].icon}</svg>
-  ${VERDICT[c.verdict].label} <span class="score num">${c.score}</span></span>`;
-const gauge = (c) => `<div class="gauge" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${c.score}" aria-label="Score ${c.score} of 100">
-  <div class="fill ${c.verdict}" style="width:${Math.max(2, c.score)}%"></div>
+  ${VERDICT[c.verdict].label}${c.score == null ? '' : ` <span class="score num">${c.score}</span>`}</span>`;
+const gauge = (c) => `<div class="gauge" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${c.score ?? 0}" aria-label="${c.score == null ? 'No score' : `Score ${c.score} of 100`}">
+  <div class="fill ${c.verdict}" style="width:${c.score == null ? 0 : Math.max(2, c.score)}%"></div>
   <span class="tick" style="left:35%"></span><span class="tick" style="left:65%"></span></div>`;
 
 const RESULT = {
@@ -122,6 +147,12 @@ async function load({ quiet = false } = {}) {
       state.data = await getJson(dashboardUrl(), signal);
       if (!applyMode.timer) applyMode();
     }
+    if (state.route.view === 'lens') {
+      // Fetched once per visit: re-rendering on every refresh would wipe
+      // what the user is typing into the holdings table.
+      if (!state.lens) await loadLens();
+      else { $('#refresh').classList.remove('spinning'); renderStatus(state.data); return; }
+    }
     if (state.route.view === 'etf') {
       await loadDetail(state.route.symbol, { signal, force: true }).catch((err) => {
         if (err.name === 'AbortError') throw err;
@@ -160,17 +191,44 @@ function showErrors(errors) {
 
 // ------------------------------------------------------------------ routing
 function parseRoute() {
+  if (/^#\/lens\b/.test(location.hash)) return { view: 'lens' };
   const m = location.hash.match(/^#\/etf\/([^/?]+)/);
   return m ? { view: 'etf', symbol: decodeURIComponent(m[1]).toUpperCase() } : { view: 'dashboard' };
+}
+
+// #/lens?h=SPY:10,cash:500 — holdings shared with "Export link".
+function importHoldingsFromHash() {
+  const m = location.hash.match(/[?&]h=([^&]*)/);
+  if (!m) return;
+  const incoming = decodeHoldings(decodeURIComponent(m[1]));
+  const current = loadHoldings(store);
+  const hasCurrent = Object.keys(current.shares).length || current.cash;
+  if (!hasCurrent || confirm('Load the holdings from this link? They replace the holdings saved in this browser.')) {
+    store.set('holdings', incoming);
+  }
+  history.replaceState(null, '', `${location.pathname}${location.search}#/lens`);
+}
+
+async function loadLens({ force = false } = {}) {
+  if (state.lens && !state.lens.error && !force) return;
+  try {
+    state.lens = await getJson(state.mode === 'static' ? 'data/lens.json' : 'api/lens');
+  } catch (err) {
+    state.lens = { error: err.message };
+  }
 }
 
 let dashboardScroll = 0;
 async function onRoute() {
   const prev = state.route;
   state.route = parseRoute();
-  if (prev.view === 'dashboard' && state.route.view === 'etf') dashboardScroll = scrollY;
+  if (prev.view === 'dashboard' && state.route.view !== 'dashboard') dashboardScroll = scrollY;
+  if (state.route.view === 'lens') importHoldingsFromHash();
   render();
-  if (state.route.view === 'etf') {
+  if (state.route.view === 'lens') {
+    scrollTo(0, 0);
+    if (state.mode) { await loadLens(); render(); }
+  } else if (state.route.view === 'etf') {
     scrollTo(0, 0);
     if (state.mode && !state.details.has(state.route.symbol)) {
       try {
@@ -180,7 +238,7 @@ async function onRoute() {
       }
       render();
     }
-  } else if (prev.view === 'etf') {
+  } else if (prev.view !== 'dashboard') {
     requestAnimationFrame(() => scrollTo(0, dashboardScroll));
   }
 }
@@ -191,16 +249,25 @@ const openEtf = (symbol) => { location.hash = `#/etf/${encodeURIComponent(symbol
 function render() {
   const d = state.data;
   renderRanges();
-  const onEtf = state.route.view === 'etf';
-  $('#view-dashboard').hidden = onEtf;
+  const { view } = state.route;
+  const onEtf = view === 'etf';
+  const onLens = view === 'lens';
+  $('#view-dashboard').hidden = view !== 'dashboard';
   $('#view-etf').hidden = !onEtf;
-  $('#back').hidden = !onEtf;
-  $('.sort').hidden = onEtf;
-  $('#add-form').hidden = onEtf || state.mode === 'static';
+  $('#view-lens').hidden = !onLens;
+  $('#back').hidden = view === 'dashboard';
+  $('#lens-link').hidden = onLens;
+  $('#ranges').hidden = onLens;
+  $('.sort').hidden = view !== 'dashboard';
+  $('#add-form').hidden = view !== 'dashboard' || state.mode === 'static';
   hideTooltip();
   if (!d) return;
   renderStatus(d);
-  showErrors(d.errors);
+  showErrors(onLens ? [] : d.errors);
+  if (onLens) {
+    renderLensPage($('#view-lens'), state.lens, ctx);
+    return;
+  }
   if (onEtf) {
     renderEtfPage(state.route.symbol);
     return;
@@ -213,7 +280,12 @@ function render() {
 }
 
 function renderRanges() {
-  $('#ranges').innerHTML = RANGES.map((r) => `<button role="radio" aria-checked="${r === state.range}" data-range="${r}">${r}</button>`).join('');
+  const etf = state.route.view === 'etf' && state.data?.etfs.find((x) => x.symbol === state.route.symbol);
+  const days = etf?.listing?.historyDays ?? Infinity;
+  $('#ranges').innerHTML = RANGES.map((r) => {
+    const short = days < RANGE_DAYS[r];
+    return `<button role="radio" aria-checked="${r === state.range}" data-range="${r}"${short ? ` class="short" title="${esc(etf.symbol)} has only ${(days / 252).toFixed(1)} years of history"` : ''}>${r}</button>`;
+  }).join('');
 }
 $('#ranges').addEventListener('click', (e) => {
   const r = e.target.closest('button')?.dataset.range;
@@ -246,10 +318,11 @@ function renderStatus(d) {
 
 function renderSummary(d) {
   const count = (v) => d.etfs.filter((e) => e.composite.verdict === v).length;
-  const best = [...d.etfs].sort((a, b) => b.composite.score - a.composite.score)[0];
+  const best = d.etfs.filter((e) => e.composite.score != null).sort((a, b) => b.composite.score - a.composite.score)[0];
+  const young = count('insufficient');
   const tile = (verdict, n) => `<div class="tile">
       <div class="label"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true" style="fill:var(--${VERDICT[verdict].color})">${VERDICT[verdict].icon}</svg>${VERDICT[verdict].label}</div>
-      <div class="value">${n}</div><div class="hint">of ${d.etfs.length} ETFs · ${d.range}</div></div>`;
+      <div class="value">${n}</div><div class="hint">of ${d.etfs.length} ETFs · ${d.range}${verdict === 'neutral' && young ? ` · ${young} too new to score` : ''}</div></div>`;
   $('#summary').innerHTML = tile('favorable', count('favorable')) + tile('neutral', count('neutral'))
     + tile('unfavorable', count('unfavorable'))
     + `<div class="tile"><div class="label">Risk-free rate (13-wk T-bill)</div>
@@ -259,7 +332,7 @@ function renderSummary(d) {
 
 function sortEtfs(etfs, key) {
   const by = {
-    score: (e) => -e.composite.score,
+    score: (e) => -(e.composite.score ?? -1),
     return: (e) => -(e.metrics.totalReturn ?? -Infinity),
     excess: (e) => -(e.metrics.excessReturn ?? -Infinity),
     day: (e) => -(e.quote?.changePct ?? -Infinity),
@@ -291,7 +364,7 @@ function renderGrid(etfs) {
         <div>
           <div class="ticker">${esc(e.symbol)}</div>
           <div class="name" title="${esc(e.name)}">${esc(e.name)}</div>
-          <span class="chip">${esc(e.category || 'ETF')}</span>
+          <span class="chip">${esc(e.category || 'ETF')}</span>${listingBadges(e.listing)}
         </div>
         ${badge(e.composite)}
       </div>
@@ -300,11 +373,12 @@ function renderGrid(etfs) {
         <svg class="spark" data-spark="${esc(e.symbol)}" preserveAspectRatio="none" aria-hidden="true"></svg>
         <div class="spark-legend"><span class="key"><i class="etf"></i>${esc(e.symbol)}</span><span class="key"><i class="bench"></i>${esc(e.benchmark)} (benchmark)</span></div>
       </div>
+      ${e.coverage && !e.coverage.filled ? `<div class="too-new">Only ${(e.coverage.days / 252).toFixed(1)} years of history, so there’s no ${state.range} score. Pick a shorter window.</div>` : `
       <div class="checks" title="${e.composite.passed} passed · ${e.composite.failed} failed of ${e.composite.total} benchmark tests">
         ${e.signals.map((s) => `<span class="check ${RESULT[s.score].cls}"></span>`).join('')}
-      </div>
+      </div>`}
       <div class="stats">
-        <div class="stat"><div class="k">${state.range} return</div><div class="v num ${signClass(m.totalReturn)}">${fmtPct(m.totalReturn)}</div></div>
+        <div class="stat"><div class="k">${returnLabel(e)}</div><div class="v num ${signClass(m.totalReturn)}">${fmtPct(m.totalReturn)}</div></div>
         <div class="stat"><div class="k">vs ${esc(e.benchmark)}</div><div class="v num ${signClass(m.excessReturn)}">${fmtPct(m.excessReturn)}</div></div>
         <div class="stat"><div class="k">Sharpe</div><div class="v num">${fmtNum(m.sharpe)}</div></div>
         <div class="stat"><div class="k">Max DD</div><div class="v num">${fmtPct(m.maxDrawdown, 1, false)}</div></div>
@@ -340,7 +414,7 @@ $('#grid').addEventListener('keydown', (ev) => {
 // ------------------------------------------------------------------ table
 const COLUMNS = [
   { key: 'symbol', label: 'ETF', get: (e) => e.symbol, fmt: (v, e) => `<strong>${esc(v)}</strong> <span class="muted small">vs ${esc(e.benchmark)}</span>` },
-  { key: 'score', label: 'Score', get: (e) => e.composite.score, fmt: (v, e) => badge(e.composite) },
+  { key: 'score', label: 'Score', get: (e) => e.composite.score ?? -1, fmt: (v, e) => badge(e.composite) },
   { key: 'price', label: 'Price', get: (e) => e.quote?.price, fmt: (v) => fmtPrice(v) },
   { key: 'day', label: 'Today', get: (e) => e.quote?.changePct, fmt: (v) => pctCell(v, 2) },
   { key: 'ret', label: 'Return', get: (e) => e.metrics.totalReturn, fmt: (v) => pctCell(v) },
@@ -348,8 +422,8 @@ const COLUMNS = [
   { key: 'vol', label: 'Volatility', get: (e) => e.metrics.volatility, fmt: (v) => fmtPct(v, 1, false) },
   { key: 'sharpe', label: 'Sharpe', get: (e) => e.metrics.sharpe, fmt: (v) => fmtNum(v) },
   { key: 'sortino', label: 'Sortino', get: (e) => e.metrics.sortino, fmt: (v) => fmtNum(v) },
-  { key: 'alpha', label: 'Alpha', get: (e) => e.metrics.alpha, fmt: (v) => pctCell(v) },
-  { key: 'beta', label: 'Beta', get: (e) => e.metrics.beta, fmt: (v) => fmtNum(v) },
+  { key: 'alpha', label: 'Alpha (CAPM)', get: (e) => e.metrics.capmAlpha, fmt: (v) => pctCell(v) },
+  { key: 'beta', label: 'Beta (mkt)', get: (e) => e.metrics.capmBeta, fmt: (v) => fmtNum(v) },
   { key: 'ir', label: 'Info ratio', get: (e) => e.metrics.informationRatio, fmt: (v) => fmtNum(v) },
   { key: 'dd', label: 'Max DD', get: (e) => e.metrics.maxDrawdown, fmt: (v) => fmtPct(v, 1, false) },
   { key: 'rsi', label: 'RSI 14', get: (e) => e.metrics.rsi14, fmt: (v) => fmtNum(v, 0) },
@@ -431,22 +505,25 @@ function renderEtfPage(symbol) {
       <div class="etf-id">
         <div class="eyebrow">${esc(e.category || 'ETF')} · benchmark ${esc(e.benchmark)}</div>
         <h2 class="etf-title">${esc(e.symbol)} <span>${esc(e.name)}</span></h2>
+        <div class="flags">${listingBadges(e.listing, { long: true })}${e.listing?.thin ? noteBtn('thin') : ''}</div>
         <div class="price-row"><span class="price big-price num">${fmtPrice(e.quote?.price)}</span>${deltaHtml(e.quote)}</div>
       </div>
       <div class="verdict-card ${e.composite.verdict}">
-        <div class="verdict-top"><span class="big num">${e.composite.score}</span>${badge(e.composite)}</div>
+        <div class="verdict-top"><span class="big num">${e.composite.score ?? '—'}</span>${badge(e.composite)}</div>
         ${gauge(e.composite)}
-        <div class="muted small">${e.composite.passed} passed · ${e.composite.failed} failed · ${e.composite.total - e.composite.passed - e.composite.failed} neutral · ${state.range} window</div>
+        <div class="muted small">${e.composite.score == null
+          ? `Only ${(e.coverage.days / 252).toFixed(1)} years of history: no ${state.range} score. The figures below cover what history exists.`
+          : `${e.composite.passed} passed · ${e.composite.failed} failed · ${e.composite.total - e.composite.passed - e.composite.failed} neutral · ${state.range} window`}</div>
       </div>
     </section>
 
     <section class="mini-row">
-      ${tile(`${state.range} return`, fmtPct(m.totalReturn), signClass(m.totalReturn))}
+      ${tile(returnLabel(e), fmtPct(m.totalReturn), signClass(m.totalReturn))}
       ${tile(`vs ${esc(e.benchmark)}`, fmtPct(m.excessReturn), signClass(m.excessReturn))}
       ${tile('Volatility', fmtPct(m.volatility, 1, false))}
       ${tile('Sharpe', fmtNum(m.sharpe))}
       ${tile('Max drawdown', fmtPct(m.maxDrawdown, 1, false))}
-      ${tile('Beta', fmtNum(m.beta))}
+      ${tile('Beta (market)', fmtNum(m.capmBeta))}
       ${tile('RSI (14)', fmtNum(m.rsi14, 0))}
     </section>
 
@@ -470,7 +547,7 @@ function renderEtfPage(symbol) {
     </div>
 
     <div class="panel">
-      <div class="panel-head"><div><h3>Benchmark tests</h3><p class="muted">What drives the ${e.composite.score} score over the ${state.range} window</p></div></div>
+      <div class="panel-head"><div><h3>Benchmark tests</h3><p class="muted">${e.composite.score == null ? `Shown for reference; not scored because the fund is younger than the ${state.range} window` : `What drives the ${e.composite.score} score over the ${state.range} window`}</p></div></div>
       <div class="scroll-x"><table class="data">
         <thead><tr><th>Test</th><th>Compared against</th><th>Result</th><th>Value</th><th style="text-align:left">Detail</th><th>Weight</th></tr></thead>
         <tbody>${e.signals.map((s) => {
@@ -488,6 +565,8 @@ function renderEtfPage(symbol) {
       ${d && !d.error ? scorecardTable(d, e) : detailPlaceholder(d)}
     </div>
 
+    <section id="course-section" class="course-section">${d && !d.error ? '' : detailPlaceholder(d)}</section>
+
     <div class="two">
       <div class="panel">
         <div class="panel-head"><div><h3>Trailing returns</h3><p class="muted">3Y and 5Y are annualised</p></div></div>
@@ -504,7 +583,8 @@ function renderEtfPage(symbol) {
             <tr class="static"><td>Sharpe</td><td>${fmtNum(m.sharpe)}</td><td>${fmtNum(b.sharpe)}</td></tr>
             <tr class="static"><td>Sortino</td><td>${fmtNum(m.sortino)}</td><td>${fmtNum(b.sortino)}</td></tr>
             <tr class="static"><td>Max drawdown</td><td>${fmtPct(m.maxDrawdown, 1, false)}</td><td>${fmtPct(b.maxDrawdown, 1, false)}</td></tr>
-            <tr class="static"><td>Alpha · beta</td><td>${fmtPct(m.alpha)} · ${fmtNum(m.beta)}</td><td>— · 1.00</td></tr>
+            <tr class="static"><td>Alpha · beta vs ${esc(e.benchmark)}</td><td>${fmtPct(m.alpha)} · ${fmtNum(m.beta)}</td><td>— · 1.00</td></tr>
+            <tr class="static"><td>CAPM alpha · beta vs ${esc(m.marketSymbol || 'SPY')} ${noteBtn('alpha')}</td><td>${fmtPct(m.capmAlpha)} · ${fmtNum(m.capmBeta)}</td><td></td></tr>
             <tr class="static"><td>Correlation · tracking error</td><td>${fmtNum(m.correlation)} · ${fmtPct(m.trackingError, 1, false)}</td><td>1.00 · —</td></tr>
           </tbody>
         </table>
@@ -548,6 +628,7 @@ function renderEtfPage(symbol) {
     fmt: (v) => `${(v * 100).toFixed(1)}%`, baseline: 0, maxZero: true,
   });
   if (!d || d.error) return;
+  renderCourseSection($('#course-section'), d, e, ctx);
 
   const h = d.history;
   const i0 = windowStart(h.dates, state.range);
@@ -807,6 +888,19 @@ function showTooltip(cx, cy, html) {
 }
 function hideTooltip() { $('#tooltip').hidden = true; }
 
+// ------------------------------------------------------------------ lens wiring
+// Helpers the Course Lens module draws with.
+const ctx = {
+  esc, fmtPct, fmtNum, fmtPrice, pctCell, store, el, chartFrame, yAxis, niceTicks,
+  showTooltip, hideTooltip, rerender: () => render(),
+};
+installNotes(esc);
+$('#view-lens').addEventListener('click', (ev) => {
+  if (ev.target.closest('input, select, button, summary, a')) return;
+  const tr = ev.target.closest('tr[data-symbol]');
+  if (tr) openEtf(tr.dataset.symbol);
+});
+
 // ------------------------------------------------------------------ boot
 let resizeTimer;
 let lastWidth = innerWidth;
@@ -816,9 +910,14 @@ addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => { if (state.route.view === 'etf') render(); }, 150);
 });
-$('#refresh').addEventListener('click', () => load({ quiet: true }));
+$('#refresh').addEventListener('click', async () => {
+  // Automatic refreshes leave the Course Lens alone; an explicit click reloads it.
+  if (state.route.view === 'lens') { state.lens = null; render(); }
+  load({ quiet: true });
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state.mode) load({ quiet: true }); });
 
 $('#grid').innerHTML = Array.from({ length: 6 }, () => '<div class="card skeleton"></div>').join('');
 state.route = parseRoute();
+if (state.route.view === 'lens') importHoldingsFromHash();
 load();

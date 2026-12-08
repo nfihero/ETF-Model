@@ -1,7 +1,13 @@
-import { ETFS, RANGES, RISK_FREE_SYMBOL } from './config.js';
+import {
+  COMPARABLES, ETFS, LONG_RATE_SYMBOL, MARKET_PROXIES, RANGES, RISK_FREE_SYMBOL,
+} from './config.js';
 import { getSeries } from './data.js';
+import { fundCourseSection, listingInfo } from './lens.js';
 import * as M from './metrics.js';
 import { buildSignals, compositeScore } from './scoring.js';
+
+// The CAPM market portfolio for the score's alpha test (FIN 361 L10).
+const MARKET = MARKET_PROXIES[0];
 
 // Index of the first point inside the window (the bar before the window is
 // kept as the base so a 1M return spans 21 daily moves).
@@ -13,6 +19,12 @@ export function windowStart(dates, range) {
     return Math.max(0, i - 1);
   }
   return Math.max(0, dates.length - 1 - spec);
+}
+
+// Whether a series has enough history to fill a window (YTD always fits).
+export function windowFilled(dates, range) {
+  const spec = RANGES[range];
+  return spec === 'ytd' || dates.length - 1 >= spec;
 }
 
 function riskFreeRate(rfSeries, fromDate) {
@@ -36,7 +48,7 @@ function seriesStats(prices, rfDaily) {
 const finite = (x) => (Number.isFinite(x) ? x : null);
 const round = (xs, d = 4) => xs.map((x) => Math.round(x * 10 ** d) / 10 ** d);
 
-export function analyze(etf, etfSeries, benchSeries, rfSeries, range) {
+export function analyze(etf, etfSeries, benchSeries, rfSeries, range, marketSeries = benchSeries) {
   const { dates, left, right } = M.alignSeries(etfSeries.points, benchSeries.points);
   if (dates.length < 3) throw new Error(`${etf.symbol}: not enough overlapping history with ${etf.benchmark}`);
 
@@ -51,6 +63,13 @@ export function analyze(etf, etfSeries, benchSeries, rfSeries, range) {
   const rb = M.dailyReturns(b);
   const own = seriesStats(p, rfDaily);
   const bench = seriesStats(b, rfDaily);
+  const filled = windowFilled(dates, range);
+
+  // CAPM alpha and beta against the market portfolio over the same window.
+  const mkt = M.alignSeries(etfSeries.points, marketSeries.points);
+  const k0 = mkt.dates.findIndex((d) => d >= wDates[0]);
+  const rM = k0 >= 0 ? M.dailyReturns(mkt.right.slice(k0)) : [];
+  const rE = k0 >= 0 ? M.dailyReturns(mkt.left.slice(k0)) : [];
 
   // Trend and momentum always use full history, independent of the window.
   const full = etfSeries.points.map((x) => x.close);
@@ -70,6 +89,9 @@ export function analyze(etf, etfSeries, benchSeries, rfSeries, range) {
     riskFree: rf,
     beta: M.beta(r, rb),
     alpha: M.jensensAlpha(r, rb, rfDaily),
+    marketSymbol: marketSeries.symbol,
+    capmBeta: M.beta(rE, rM),
+    capmAlpha: M.jensensAlpha(rE, rM, rfDaily),
     correlation: M.correlation(r, rb),
     trackingError: M.trackingError(r, rb),
     informationRatio: M.informationRatio(r, rb),
@@ -82,7 +104,10 @@ export function analyze(etf, etfSeries, benchSeries, rfSeries, range) {
   };
 
   const signals = buildSignals(metrics);
-  const composite = compositeScore(signals);
+  // A window the fund hasn't existed for long enough gets no verdict rather
+  // than one computed on a shorter period than its label says.
+  const composite = filled ? compositeScore(signals)
+    : { score: null, verdict: 'insufficient', passed: 0, failed: 0, total: signals.length };
 
   // Clean metrics for JSON (NaN -> null).
   const clean = Object.fromEntries(Object.entries(metrics).map(([k, v]) => [
@@ -99,6 +124,8 @@ export function analyze(etf, etfSeries, benchSeries, rfSeries, range) {
     benchmark: etf.benchmark,
     source: etfSeries.source === 'live' && benchSeries.source === 'live' ? 'live' : 'demo',
     quote: etfSeries.quote,
+    coverage: { filled, days: wDates.length - 1, from: wDates[0] },
+    listing: listingInfo(etfSeries),
     metrics: clean,
     signals: signals.map((s) => ({ ...s, value: finite(s.value) })),
     composite,
@@ -117,7 +144,7 @@ export async function buildDashboard({ range, extra = [] }) {
   for (const e of extra) {
     if (!etfs.some((x) => x.symbol === e.symbol)) etfs.push(e);
   }
-  const symbols = new Set([RISK_FREE_SYMBOL]);
+  const symbols = new Set([RISK_FREE_SYMBOL, MARKET]);
   for (const e of etfs) { symbols.add(e.symbol); symbols.add(e.benchmark); }
 
   const entries = await Promise.all([...symbols].map(async (s) => [s, await getSeries(s)]));
@@ -128,7 +155,7 @@ export async function buildDashboard({ range, extra = [] }) {
   const errors = [];
   for (const etf of etfs) {
     try {
-      results.push(analyze(etf, data[etf.symbol], data[etf.benchmark], rf, range));
+      results.push(analyze(etf, data[etf.symbol], data[etf.benchmark], rf, range, data[MARKET]));
     } catch (err) {
       errors.push({ symbol: etf.symbol, message: err.message });
     }
@@ -158,7 +185,7 @@ export const ALT_BENCHMARKS = [
 const HISTORY_POINTS = 1261; // ~5 years of daily bars for the price chart
 
 function lookupEtf(symbol, benchmark) {
-  const known = ETFS.find((e) => e.symbol === symbol);
+  const known = [...ETFS, ...COMPARABLES].find((e) => e.symbol === symbol);
   const etf = known ? { ...known } : { symbol, name: symbol, category: 'Custom', benchmark: 'SPY' };
   if (benchmark) etf.benchmark = benchmark;
   return etf;
@@ -238,7 +265,7 @@ export async function buildEtfDetail({ symbol, benchmark }) {
   const etf = lookupEtf(symbol, benchmark);
   const alts = [{ symbol: etf.benchmark, label: `Category benchmark` }, ...ALT_BENCHMARKS]
     .filter((a, i, all) => a.symbol !== etf.symbol && all.findIndex((x) => x.symbol === a.symbol) === i);
-  const symbols = [...new Set([etf.symbol, RISK_FREE_SYMBOL, ...alts.map((a) => a.symbol)])];
+  const symbols = [...new Set([etf.symbol, RISK_FREE_SYMBOL, LONG_RATE_SYMBOL, MARKET, ...alts.map((a) => a.symbol)])];
   const data = Object.fromEntries(await Promise.all(symbols.map(async (s) => [s, await getSeries(s)])));
   const own = data[etf.symbol];
   const bench = data[etf.benchmark];
@@ -257,7 +284,7 @@ export async function buildEtfDetail({ symbol, benchmark }) {
   for (const range of Object.keys(RANGES)) {
     scorecards[range] = alts.map((alt) => {
       try {
-        const a = analyze({ ...etf, benchmark: alt.symbol }, own, data[alt.symbol], rf, range);
+        const a = analyze({ ...etf, benchmark: alt.symbol }, own, data[alt.symbol], rf, range, data[MARKET]);
         return {
           symbol: alt.symbol,
           label: alt.label,
@@ -284,6 +311,8 @@ export async function buildEtfDetail({ symbol, benchmark }) {
     benchmark: etf.benchmark,
     source: own.source === 'live' && bench.source === 'live' ? 'live' : 'demo',
     quote: own.quote,
+    listing: listingInfo(own),
+    course: fundCourseSection(own, data[MARKET], rf, data[LONG_RATE_SYMBOL]),
     history: {
       dates: pts.slice(from).map((x) => x.date),
       price: raw.slice(from).map(r2),
